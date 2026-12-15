@@ -174,12 +174,17 @@ APP_REPO_PATH ?= ../tanmatsu-app-repository/$(APP_SLUG_NAME)
 .PHONY: apprepo
 apprepo: build
 	@echo "=== Updating app repository ==="
-	mkdir -p $(APP_REPO_PATH)
+	mkdir -p $(APP_REPO_PATH)/assets
 	cp metadata/metadata.json $(APP_REPO_PATH)/metadata.json
 	cp metadata/icon16.png $(APP_REPO_PATH)/icon16.png
 	cp metadata/icon32.png $(APP_REPO_PATH)/icon32.png
 	cp metadata/icon64.png $(APP_REPO_PATH)/icon64.png
 	cp $(BUILD)/app.so $(APP_REPO_PATH)/app.so
+	@for a in $(notdir $(wildcard assets/*)); do \
+	  cp assets/$$a $(APP_REPO_PATH)/assets/$$a || exit 1; \
+	  echo "  $$a"; \
+	done
+	@echo "  $(words $(notdir $(wildcard assets/*))) asset file(s) copied, matching metadata.json"
 	@echo "=== App repository updated at $(APP_REPO_PATH) ==="
 
 # Preparation
