@@ -8,8 +8,9 @@ BADGELINKPORT ?=
 SHELL := /usr/bin/env bash
 
 # App installation settings
-APP_SLUG_NAME ?= tld.username.gracetemplate
-APP_INSTALL_BASE_PATH ?= /int/apps/
+APP_SLUG_NAME ?= at.cavac.santasrun
+# The demo's artwork and music are a few MB; they live on the card, not in /int.
+APP_INSTALL_BASE_PATH ?= /sd/apps/
 APP_INSTALL_PATH = $(APP_INSTALL_BASE_PATH)$(APP_SLUG_NAME)
 
 # ESP-IDF tools path (needed for the RISC-V cross-compiler)
@@ -119,6 +120,12 @@ install: build
 	cd badgelink/tools; ./badgelink.sh $(BADGELINK_CONN) fs upload $(APP_INSTALL_PATH)/icon64.png ../../metadata/icon64.png
 	@echo "Uploading app.so..."
 	cd badgelink/tools; ./badgelink.sh $(BADGELINK_CONN) fs upload $(APP_INSTALL_PATH)/app.so ../../$(BUILD)/app.so
+	@echo "Uploading assets/ ($(notdir $(wildcard assets/*)))..."
+	cd badgelink/tools; ./badgelink.sh $(BADGELINK_CONN) fs mkdir $(APP_INSTALL_PATH)/assets >/dev/null 2>&1 || true
+	@for a in $(notdir $(wildcard assets/*)); do \
+	  ( cd badgelink/tools && ./badgelink.sh $(BADGELINK_CONN) fs upload $(APP_INSTALL_PATH)/assets/$$a ../../assets/$$a >/dev/null ) || exit 1; \
+	  echo "  $$a"; \
+	done
 	@echo "=== Installation complete ==="
 
 GRACELOADER_SLUG ?= at.cavac.graceloader

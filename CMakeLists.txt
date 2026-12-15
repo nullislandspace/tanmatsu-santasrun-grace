@@ -11,6 +11,12 @@ project(app C)
 set(APP_SOURCES
     main/main.c
     main/crt0.c
+    main/ppa_queue.c
+    main/assets.c
+    main/santasrun.c
+    main/audio.c
+    main/mp3_player.c
+    main/app_volume.c
 )
 
 # Automated device tests (main/testkit/, README "Automated device tests").
@@ -29,6 +35,7 @@ set(APP_SOURCES
 # Include directories — add paths to your headers here
 set(APP_INCLUDES
     main
+    main/internal
     include
     include/esp_additions/include
 )

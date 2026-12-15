@@ -1,46 +1,236 @@
+// =====================================================================
+//  Santa's Run  --  main.c
+//  A port of cavac.at's 2012 Christmas demo (xmas2012) to the Tanmatsu.
+//
+//  Frame pipeline: the display driver's two framebuffers are wrapped in
+//  pax_buf_t with the panel's rotation applied, so everything above is
+//  written in logical 800x480 coordinates. Each frame is submitted to the
+//  PPA as an ordered batch of fills and alpha blends into the back buffer
+//  (ppa_queue), the batch is waited for by job id, then the buffer is
+//  handed to the display by page flip and the next frame is drawn into the
+//  other one -- classic double buffering, with the refresh interrupt
+//  telling us when the display has let go of a buffer.
+//
+//  Esc or F1 leaves the demo. The volume keys adjust the global volume and
+//  persist it to NVS (app_volume.c), separately for speaker and headphones
+//  depending on the audio jack state.
+// =====================================================================
+
+#include <inttypes.h>
 #include <stdio.h>
+#include <string.h>
+#include "app_volume.h"
+#include "assets.h"
+#include "audio.h"
 #include "bsp/device.h"
 #include "bsp/display.h"
 #include "bsp/input.h"
-#include "bsp/led.h"
-#include "bsp/power.h"
-#include "gl_input.h"
 #include "driver/gpio.h"
+#include "esp_cache.h"
+#include "esp_err.h"
+#include "esp_heap_caps.h"
+#include "esp_lcd_mipi_dsi.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_types.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "gl_input.h"
+#include "graceloader.h"
 #include "hal/lcd_types.h"
+#include "mp3_player.h"
 #include "nvs_flash.h"
-#include "pax_fonts.h"
 #include "pax_gfx.h"
-#include "pax_text.h"
 #include "portmacro.h"
+#include "ppa_queue.h"
+#include "santasrun.h"
 
-// Constants
+#define FB_COUNT 2  // one buffer the PPA draws into, one the display scans out
+
 static char const TAG[] = "main";
 
-// Global variables
-static size_t                       display_h_res        = 0;
-static size_t                       display_v_res        = 0;
-static bsp_display_color_format_t   display_color_format = BSP_DISPLAY_COLOR_FORMAT_16_565RGB;
-static bsp_display_endianness_t     display_data_endian  = BSP_DISPLAY_ENDIAN_LITTLE;
-static pax_buf_t                    fb                   = {0};
-static QueueHandle_t                input_event_queue    = NULL;
+static size_t                 s_raw_w         = 0;  // panel memory dims (480 x 800)
+static size_t                 s_raw_h         = 0;
+static esp_lcd_panel_handle_t s_panel         = NULL;
+static pax_buf_t              s_fbs[FB_COUNT] = {{0}, {0}};
+static int                    s_fb_back       = 1;  // the display shows the other one
+static QueueHandle_t          s_input_queue   = NULL;
+static QueueHandle_t          s_refresh_sem   = NULL;
 
-#if defined(CONFIG_BSP_TARGET_KAMI)
-// Temporary addition for supporting epaper devices (irrelevant for Tanmatsu)
-static pax_col_t palette[] = {0xffffffff, 0xff000000, 0xffff0000};  // white, black, red
-#endif
+static santasrun_assets_t s_assets;
+static santasrun_t        s_scene;
 
-void blit(void) {
-    bsp_display_blit(0, 0, display_h_res, display_v_res, pax_buf_get_pixels(&fb));
+// Called by graceloader from the display's refresh interrupt.
+static bool on_refresh_done(esp_lcd_panel_handle_t panel, esp_lcd_dpi_panel_event_data_t* edata, void* user_ctx) {
+    (void)panel;
+    (void)edata;
+    (void)user_ctx;
+    BaseType_t woken = pdFALSE;
+    xSemaphoreGiveFromISR(s_refresh_sem, &woken);
+    return woken == pdTRUE;
+}
+
+// Hand the back buffer to the display, then wait until the display has let
+// go of the buffer we want to draw into next. With num_fbs = 2 draw_bitmap
+// only selects a buffer for the next refresh (see graceloader.h), so this is
+// a page flip and not a copy.
+static void present(void) {
+    pax_buf_t* fb = &s_fbs[s_fb_back];
+    void*      px = pax_buf_get_pixels_rw(fb);
+
+    // The PPA wrote this buffer by DMA behind the CPU cache: write back and
+    // drop the lines so the frame in memory is the frame being displayed.
+    esp_cache_msync(px, pax_buf_get_size(fb),
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    esp_lcd_panel_draw_bitmap(s_panel, 0, 0, (int)s_raw_w, (int)s_raw_h, px);
+
+    xSemaphoreTake(s_refresh_sem, 0);  // drop a give from before the selection
+    if (xSemaphoreTake(s_refresh_sem, pdMS_TO_TICKS(100)) != pdTRUE) {
+        ESP_LOGW(TAG, "no refresh done; continuing without vsync sync");
+    }
+    s_fb_back = 1 - s_fb_back;
+}
+
+// Drain the input queue. Volume/jack events go to app_volume first; Esc or
+// F1 ends the demo.
+static bool handle_input(void) {
+    bsp_input_event_t event;
+    while (xQueueReceive(s_input_queue, &event, 0) == pdTRUE) {
+        if (app_volume_handle_event(&event)) {
+            continue;
+        }
+        if (event.type == INPUT_EVENT_TYPE_NAVIGATION) {
+            if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F1 && event.args_navigation.state) {
+                ESP_LOGI(TAG, "F1: exiting");
+                return true;
+            }
+        } else if (event.type == INPUT_EVENT_TYPE_SCANCODE) {
+            uint32_t scancode = event.args_scancode.scancode & ~BSP_INPUT_SCANCODE_RELEASE_MODIFIER;
+            if (scancode == BSP_INPUT_SCANCODE_ESC) {
+                ESP_LOGI(TAG, "Esc: exiting");
+                return true;
+            }
+        }
+    }
+
+    // Also poll Esc, so a key held across a frame boundary or one that only
+    // arrives through the USB-keyboard path still ends the demo.
+    bool pressed = false;
+    if (gl_input_read_scancode(BSP_INPUT_SCANCODE_ESC, &pressed) == ESP_OK && pressed) {
+        ESP_LOGI(TAG, "Esc held: exiting");
+        return true;
+    }
+    return false;
+}
+
+// Report the panel's own pixel format / endianness / rotation so the artwork
+// cache can be built in exactly the same layout: then every PPA job is a
+// straight copy with no conversion or rotation on either side.
+static bool setup_display(pax_orientation_t* out_orientation, pax_buf_type_t* out_format, bool* out_reversed) {
+    bsp_display_color_format_t color_format = BSP_DISPLAY_COLOR_FORMAT_16_565RGB;
+    bsp_display_endianness_t   endian       = BSP_DISPLAY_ENDIAN_LITTLE;
+
+    esp_err_t res = bsp_display_get_parameters(&s_raw_w, &s_raw_h, &color_format, &endian);
+    if (res != ESP_OK) {
+        ESP_LOGE(TAG, "bsp_display_get_parameters failed: %d", res);
+        return false;
+    }
+
+    pax_buf_type_t format = PAX_BUF_16_565RGB;
+    switch (color_format) {
+        case BSP_DISPLAY_COLOR_FORMAT_16_565RGB:
+            format = PAX_BUF_16_565RGB;
+            break;
+        case BSP_DISPLAY_COLOR_FORMAT_24_888RGB:
+            format = PAX_BUF_24_888RGB;
+            break;
+        case BSP_DISPLAY_COLOR_FORMAT_32_8888ARGB:
+            format = PAX_BUF_32_8888ARGB;
+            break;
+        default:
+            ESP_LOGE(TAG, "Unsupported display color format %d", (int)color_format);
+            return false;
+    }
+
+    pax_orientation_t orientation = PAX_O_UPRIGHT;
+    switch (bsp_display_get_default_rotation()) {
+        case BSP_DISPLAY_ROTATION_90:
+            orientation = PAX_O_ROT_CCW;
+            break;
+        case BSP_DISPLAY_ROTATION_180:
+            orientation = PAX_O_ROT_HALF;
+            break;
+        case BSP_DISPLAY_ROTATION_270:
+            orientation = PAX_O_ROT_CW;
+            break;
+        default:
+            break;
+    }
+    if (orientation != PAX_O_ROT_CW && orientation != PAX_O_UPRIGHT) {
+        ESP_LOGE(TAG, "ppa_queue does not implement orientation %d", (int)orientation);
+        return false;
+    }
+
+    bool const reversed = (endian == BSP_DISPLAY_ENDIAN_BIG);
+
+    // The artwork cache is RGB565 with a colour key, and ppa_queue_blend_key()
+    // composites 16-bit onto 16-bit: a 24/32-bit panel would need a different
+    // artwork format, so stop here rather than blit garbage.
+    if (format != PAX_BUF_16_565RGB) {
+        ESP_LOGE(TAG, "Panel is not RGB565 (format %d); the renderer needs RGB565", (int)format);
+        return false;
+    }
+
+    // The driver's own framebuffers.
+    void* fb_px[FB_COUNT] = {NULL, NULL};
+    res                   = bsp_display_get_panel(&s_panel);
+    if (res == ESP_OK) {
+        res = esp_lcd_dpi_panel_get_frame_buffer(s_panel, FB_COUNT, &fb_px[0], &fb_px[1]);
+    }
+    if (res != ESP_OK || fb_px[0] == NULL || fb_px[1] == NULL) {
+        ESP_LOGE(TAG, "Failed to get the display's framebuffers: %s", esp_err_to_name(res));
+        return false;
+    }
+
+    for (int i = 0; i < FB_COUNT; i++) {
+        pax_buf_init(&s_fbs[i], fb_px[i], (int)s_raw_w, (int)s_raw_h, format);
+        pax_buf_reversed(&s_fbs[i], reversed);
+        pax_buf_set_orientation(&s_fbs[i], orientation);
+
+        // Start both buffers off empty and get that out of the cache: the PPA
+        // writes them by DMA behind the cache, so a leftover dirty line from
+        // this memset would later be written back over PPA output.
+        memset(pax_buf_get_pixels_rw(&s_fbs[i]), 0, pax_buf_get_size(&s_fbs[i]));
+        esp_cache_msync(
+            pax_buf_get_pixels_rw(&s_fbs[i]), pax_buf_get_size(&s_fbs[i]),
+            ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE | ESP_CACHE_MSYNC_FLAG_TYPE_DATA);
+    }
+
+    s_refresh_sem = xSemaphoreCreateBinary();
+    if (s_refresh_sem == NULL) {
+        ESP_LOGE(TAG, "Failed to create the refresh semaphore");
+        return false;
+    }
+    esp_lcd_dpi_panel_event_callbacks_t const cbs = {.on_refresh_done = on_refresh_done};
+    res                                           = graceloader_display_register_callbacks(&cbs, NULL);
+    if (res != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register the refresh callback: %s", esp_err_to_name(res));
+        return false;
+    }
+
+    ESP_LOGI(TAG, "Display: %zux%" PRIuPTR " raw, %dx%d logical, format %d, orientation %d", s_raw_w, s_raw_h,
+             pax_buf_get_width(&s_fbs[0]), pax_buf_get_height(&s_fbs[0]), (int)format, (int)orientation);
+    *out_orientation = orientation;
+    *out_format      = format;
+    *out_reversed    = reversed;
+    return true;
 }
 
 void app_main(void) {
-    // Start the GPIO interrupt service
     gpio_install_isr_service(0);
 
-    // Initialize the Non Volatile Storage partition
     esp_err_t res = nvs_flash_init();
     if (res == ESP_ERR_NVS_NO_FREE_PAGES || res == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         res = nvs_flash_erase();
@@ -55,182 +245,78 @@ void app_main(void) {
         return;
     }
 
-    // Initialize the Board Support Package
-    const bsp_configuration_t bsp_configuration = {
+    // Two framebuffers, so present() flips instead of copying.
+    bsp_configuration_t const bsp_configuration = {
         .display =
             {
-                .requested_color_format = BSP_DISPLAY_COLOR_FORMAT_24_888RGB,
-                .num_fbs                = 1,
+                .requested_color_format = BSP_DISPLAY_COLOR_FORMAT_16_565RGB,
+                .num_fbs                = FB_COUNT,
             },
     };
     res = bsp_device_initialize(&bsp_configuration);
     if (res != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to initialize BSP: %d", res);
+        ESP_LOGE(TAG, "bsp_device_initialize failed: %d", res);
         return;
     }
 
-    // Get display parameters and rotation
-    res = bsp_display_get_parameters(&display_h_res, &display_v_res, &display_color_format, &display_data_endian);
-    if (res != ESP_OK) {
-        ESP_LOGE(TAG, "Failed to get display parameters: %d", res);
-        return;
-    }
+    ESP_ERROR_CHECK(gl_input_get_queue(&s_input_queue));
 
-    // Convert BSP color format into PAX buffer type
-    pax_buf_type_t format = PAX_BUF_24_888RGB;
-    switch (display_color_format) {
-        case BSP_DISPLAY_COLOR_FORMAT_16_565RGB:
-            format = PAX_BUF_16_565RGB;
-            break;
-        case BSP_DISPLAY_COLOR_FORMAT_24_888RGB:
-            format = PAX_BUF_24_888RGB;
-            break;
-        default:
-            break;
-    }
-
-    // Convert BSP display rotation format into PAX orientation type
-    bsp_display_rotation_t display_rotation = bsp_display_get_default_rotation();
     pax_orientation_t orientation = PAX_O_UPRIGHT;
-    switch (display_rotation) {
-        case BSP_DISPLAY_ROTATION_90:
-            orientation = PAX_O_ROT_CCW;
-            break;
-        case BSP_DISPLAY_ROTATION_180:
-            orientation = PAX_O_ROT_HALF;
-            break;
-        case BSP_DISPLAY_ROTATION_270:
-            orientation = PAX_O_ROT_CW;
-            break;
-        case BSP_DISPLAY_ROTATION_0:
-        default:
-            orientation = PAX_O_UPRIGHT;
-            break;
+    pax_buf_type_t    format      = PAX_BUF_16_565RGB;
+    bool              reversed    = false;
+    if (!setup_display(&orientation, &format, &reversed)) {
+        return;
     }
 
-        // Initialize graphics stack
-#if defined(CONFIG_BSP_TARGET_KAMI)
-    // Temporary addition for supporting epaper devices (irrelevant for Tanmatsu)
-    format = PAX_BUF_2_PAL;
-#endif
-    pax_buf_init(&fb, NULL, display_h_res, display_v_res, format);
-    pax_buf_reversed(&fb, display_data_endian == BSP_DISPLAY_ENDIAN_BIG);
-#if defined(CONFIG_BSP_TARGET_KAMI)
-    // Temporary addition for supporting epaper devices (irrelevant for Tanmatsu)
-    fb.palette      = palette;
-    fb.palette_size = sizeof(palette) / sizeof(pax_col_t);
-#endif
-    pax_buf_set_orientation(&fb, orientation);
+    if (!ppa_queue_init()) {
+        ESP_LOGE(TAG, "PPA queue init failed");
+        return;
+    }
+    if (!santasrun_assets_load(&s_assets, format, reversed, orientation)) {
+        ESP_LOGE(TAG, "Could not load the demo's artwork from %s/assets", graceloader_get_install_basepath());
+        return;
+    }
 
-#if defined(CONFIG_BSP_TARGET_KAMI)
-#define BLACK 0
-#define WHITE 1
-#define RED   2
-#else
-#define BLACK 0xFF000000
-#define WHITE 0xFFFFFFFF
-#define RED   0xFFFF0000
-#endif
+    santasrun_init(&s_scene);
 
-    // Get input event queue from graceloader (merges native + USB keyboard)
-    ESP_ERROR_CHECK(gl_input_get_queue(&input_event_queue));
+    i2s_chan_handle_t i2s = NULL;
+    if (santasrun_audio_init(&i2s)) {
+        santasrun_mp3_start(i2s, "snowman.mp3");
+    } else {
+        ESP_LOGW(TAG, "Audio unavailable; running the demo silently");
+    }
 
-    // LEDs
-    bsp_led_set_pixel(0, 0xFF0000);  // Red
-    bsp_led_set_pixel(1, 0x00FF00);  // Green
-    bsp_led_set_pixel(2, 0x0000FF);  // Blue
-    bsp_led_set_pixel(3, 0xFFFF00);  // Yellow
-    bsp_led_set_pixel(4, 0x00FFFF);  // Magenta
-    bsp_led_set_pixel(5, 0xFF00FF);  // Cyan
-    bsp_led_send();                  // Send data to the coprocessor
-    bsp_led_set_mode(false);         // Take control over all LEDs by disabling automatic mode
+    int64_t  t_start  = esp_timer_get_time();
+    int64_t  t_report = t_start;
+    uint64_t frames   = 0;
 
-    // Main section of the app
+    for (;;) {
+        if (handle_input()) {
+            break;
+        }
 
-    // This example shows how to read from the BSP event queue to read input events
+        santasrun_step(&s_scene);
+        int last_job = santasrun_draw(&s_scene, &s_fbs[s_fb_back], &s_assets);
+        if (last_job >= 0) {
+            ppa_queue_wait_job((uint32_t)last_job);
+        } else {
+            ppa_queue_wait_all();
+        }
+        present();
 
-    // If you want to run something at an interval in this same main thread you can replace portMAX_DELAY with an amount
-    // of ticks to wait, for example pdMS_TO_TICKS(1000)
-
-    pax_background(&fb, WHITE);
-    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 0, "Welcome! Press any key to trigger an event.");
-    blit();
-
-    while (1) {
-        bsp_input_event_t event;
-        if (xQueueReceive(input_event_queue, &event, portMAX_DELAY) == pdTRUE) {
-            switch (event.type) {
-                case INPUT_EVENT_TYPE_KEYBOARD: {
-                    if (event.args_keyboard.ascii != '\b' ||
-                        event.args_keyboard.ascii != '\t') {  // Ignore backspace & tab keyboard events
-                        ESP_LOGI(TAG, "Keyboard event %c (%02x) %s", event.args_keyboard.ascii,
-                                 (uint8_t)event.args_keyboard.ascii, event.args_keyboard.utf8);
-                        pax_simple_rect(&fb, WHITE, 0, 0, pax_buf_get_width(&fb), 72);
-                        pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 0, "Keyboard event");
-                        char text[64];
-                        snprintf(text, sizeof(text), "ASCII:     %c (0x%02x)", event.args_keyboard.ascii,
-                                 (uint8_t)event.args_keyboard.ascii);
-                        pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 18, text);
-                        snprintf(text, sizeof(text), "UTF-8:     %s", event.args_keyboard.utf8);
-                        pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 36, text);
-                        snprintf(text, sizeof(text), "Modifiers: 0x%0" PRIX32, event.args_keyboard.modifiers);
-                        pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 54, text);
-                        blit();
-                    }
-                    break;
-                }
-                case INPUT_EVENT_TYPE_NAVIGATION: {
-                    ESP_LOGI(TAG, "Navigation event %0" PRIX32 ": %s", (uint32_t)event.args_navigation.key,
-                             event.args_navigation.state ? "pressed" : "released");
-
-                    if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F1) {
-                        bsp_device_restart_to_launcher();
-                    }
-                    if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F2) {
-                        bsp_input_set_backlight_brightness(0);
-                    }
-                    if (event.args_navigation.key == BSP_INPUT_NAVIGATION_KEY_F3) {
-                        bsp_input_set_backlight_brightness(100);
-                    }
-
-                    pax_simple_rect(&fb, WHITE, 0, 100, pax_buf_get_width(&fb), 72);
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 100 + 0, "Navigation event");
-                    char text[64];
-                    snprintf(text, sizeof(text), "Key:       0x%0" PRIX32, (uint32_t)event.args_navigation.key);
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 100 + 18, text);
-                    snprintf(text, sizeof(text), "State:     %s", event.args_navigation.state ? "pressed" : "released");
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 100 + 36, text);
-                    snprintf(text, sizeof(text), "Modifiers: 0x%0" PRIX32, event.args_navigation.modifiers);
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 100 + 54, text);
-                    blit();
-                    break;
-                }
-                case INPUT_EVENT_TYPE_ACTION: {
-                    ESP_LOGI(TAG, "Action event 0x%0" PRIX32 ": %s", (uint32_t)event.args_action.type,
-                             event.args_action.state ? "yes" : "no");
-                    pax_simple_rect(&fb, WHITE, 0, 200 + 0, pax_buf_get_width(&fb), 72);
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 200 + 0, "Action event");
-                    char text[64];
-                    snprintf(text, sizeof(text), "Type:      0x%0" PRIX32, (uint32_t)event.args_action.type);
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 200 + 36, text);
-                    snprintf(text, sizeof(text), "State:     %s", event.args_action.state ? "yes" : "no");
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 200 + 54, text);
-                    blit();
-                    break;
-                }
-                case INPUT_EVENT_TYPE_SCANCODE: {
-                    ESP_LOGI(TAG, "Scancode event 0x%0" PRIX32, (uint32_t)event.args_scancode.scancode);
-                    pax_simple_rect(&fb, WHITE, 0, 300 + 0, pax_buf_get_width(&fb), 72);
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 300 + 0, "Scancode event");
-                    char text[64];
-                    snprintf(text, sizeof(text), "Scancode:  0x%0" PRIX32, (uint32_t)event.args_scancode.scancode);
-                    pax_draw_text(&fb, BLACK, pax_font_sky_mono, 16, 0, 300 + 36, text);
-                    blit();
-                    break;
-                }
-                default:
-                    break;
-            }
+        frames++;
+        int64_t const now = esp_timer_get_time();
+        if (now - t_report >= 5 * 1000 * 1000) {
+            ESP_LOGI(TAG, "%u fps after %" PRIu64 " frames, %u KB internal / %u KB SPIRAM free",
+                     (unsigned)((frames * 1000000) / (uint64_t)(now - t_report)), frames,
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+                     (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+            t_report = now;
         }
     }
+
+    ESP_LOGI(TAG, "Ran %" PRIu64 " frames in %d ms", frames, (int)((esp_timer_get_time() - t_start) / 1000));
+    santasrun_assets_free(&s_assets);
+    graceloader_display_register_callbacks(NULL, NULL);
+    bsp_device_restart_to_launcher();
 }
